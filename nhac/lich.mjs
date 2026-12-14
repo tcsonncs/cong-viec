@@ -1,6 +1,12 @@
-// Chạy trên GitHub Actions: lấy lịch công tác tuần của trường (https://naue.edu.vn/LichTuan.aspx),
+// Chạy trên GitHub Actions: lấy lịch công tác tuần của trường SONG SONG từ cả 2 nguồn:
+//   1. Nguồn mới (thử nghiệm): https://multisite.io.vn/lich-tuan/ (nhúng vanphongso.nau.edu.vn → API công khai api-gw.nau.edu.vn)
+//   2. Nguồn cũ:               https://naue.edu.vn/LichTuan.aspx
+// Gộp 2 nguồn theo tuần, chống trùng (việc có ở cả 2 nguồn chỉ lấy 1 lần, ưu tiên bản nguồn mới),
 // lọc theo vai trò của Thầy, ghi vào Firestore (users/{uid}/lich/{YYYY-Www}) và báo khi mục của Thầy mới hoặc đổi.
-// DRY=1 FILES=a.html,b.html: chạy thử với trang đã lưu, không cần mạng và Firebase.
+//
+// Chạy thử không ghi Firebase:
+//   DRY=1 FILES=old.html NEW_FILES=api_w1.json,api_w2.json node nhac/lich.mjs
+//   DRY=1 LIVE=1 node nhac/lich.mjs
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -10,18 +16,22 @@ import { fileURLToPath } from 'node:url';
 const locSrc = readFileSync(fileURLToPath(new URL('../lichloc.js', import.meta.url)), 'utf8');
 export const loc = await import('data:text/javascript;base64,' + Buffer.from(locSrc).toString('base64'));
 
-const URL_LICH = 'https://naue.edu.vn/LichTuan.aspx';
+const URL_LICH_CU = 'https://naue.edu.vn/LichTuan.aspx';
+const API_LICH_MOI = 'https://api-gw.nau.edu.vn/slink/lich-tuan/public/from';
 const SEL = 'ctl00$MainContent$ddlTuanSo';
 const DAY = 864e5;
+const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; AppCongViec/1.0)' };
 
 export const vnDate = (offset = 0, base = new Date()) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date(base.getTime() + offset * DAY));
+const vnTime = d =>
+  new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
 const vnHourMin = () => {
   const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date());
   return +p.find(x => x.type === 'hour').value * 60 + +p.find(x => x.type === 'minute').value;
 };
 
-/* ---------- Tách trang ---------- */
+/* ---------- Tách trang CŨ (naue.edu.vn/LichTuan.aspx) ---------- */
 const COMBINING = { acute: '́', grave: '̀', circ: '̂', tilde: '̃', uml: '̈', cedil: '̧', ring: '̊' };
 const NAMED = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", ndash: '–', mdash: '—', hellip: '…', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', bull: '•' };
 
@@ -45,6 +55,16 @@ const cell = (block, cls) => {
   return m ? text(m[1]) : '';
 };
 
+function assignIds(items) {
+  const seen = {};
+  for (const it of items) {
+    const base = createHash('sha1').update(it.date + '|' + loc.norm(it.content).toLowerCase()).digest('hex').slice(0, 10);
+    seen[base] = (seen[base] || 0) + 1;
+    it.id = seen[base] > 1 ? `${base}-${seen[base]}` : base;
+  }
+  return items;
+}
+
 export function parsePage(html) {
   const items = [];
   const rows = html.split(/<li class="hang">/).slice(1);
@@ -57,14 +77,7 @@ export function parsePage(html) {
       if (it.content) items.push(it);
     }
   }
-  // Mã mục: băm (ngày + nội dung); trùng nội dung trong cùng ngày thì thêm số thứ tự.
-  const seen = {};
-  for (const it of items) {
-    const base = createHash('sha1').update(it.date + '|' + loc.norm(it.content).toLowerCase()).digest('hex').slice(0, 10);
-    seen[base] = (seen[base] || 0) + 1;
-    it.id = seen[base] > 1 ? `${base}-${seen[base]}` : base;
-  }
-  return items;
+  return assignIds(items);
 }
 
 export function parseOptions(html) {
@@ -74,13 +87,15 @@ export function parseOptions(html) {
     .map(m => ({ value: m[2], label: decode(m[3]), selected: /selected/.test(m[1]) }));
 }
 
-/* ---------- Tải trang (GET, rồi POST để chọn tuần) ---------- */
+/* ---------- Tải trang CŨ (GET, rồi POST để chọn tuần) ---------- */
 const hidden = (html, name) => { const m = new RegExp(`name="${name}"[^>]*value="([^"]*)"`).exec(html); return m ? decode(m[1]) : ''; };
 
-async function fetchWeeks(count = 2) {
-  const headers = { 'User-Agent': 'Mozilla/5.0 (compatible; AppCongViec/1.0)' };
-  const r = await fetch(URL_LICH, { headers });
-  if (!r.ok) throw new Error('Trang lịch trả về mã ' + r.status);
+// Ngày bắt đầu tuần từ chữ "Tuần 10(19/10/2026 - 25/10/2026)".
+const weekStart = label => { const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(label || ''); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+
+async function fetchOldWeeks(count = 2) {
+  const r = await fetch(URL_LICH_CU, { headers: UA });
+  if (!r.ok) throw new Error('Trang lịch cũ trả về mã ' + r.status);
   const html = await r.text();
   const cookie = (r.headers.getSetCookie?.() || []).map(c => c.split(';')[0]).join('; ');
   const opts = parseOptions(html).slice(0, count);
@@ -91,15 +106,158 @@ async function fetchWeeks(count = 2) {
       __EVENTTARGET: SEL, __EVENTARGUMENT: '', __VIEWSTATE: hidden(html, '__VIEWSTATE'),
       __VIEWSTATEGENERATOR: hidden(html, '__VIEWSTATEGENERATOR'), __EVENTVALIDATION: hidden(html, '__EVENTVALIDATION'), [SEL]: o.value
     });
-    const p = await fetch(URL_LICH, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookie }, body });
+    const p = await fetch(URL_LICH_CU, { method: 'POST', headers: { ...UA, 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookie }, body });
     if (!p.ok) throw new Error('Không chọn được tuần ' + o.label + ' (mã ' + p.status + ')');
     pages.push({ label: o.label, html: await p.text() });
   }
-  return pages;
+  return pages.map(p => {
+    const items = parsePage(p.html);
+    const start = weekStart(p.label) || (items.length ? loc.mondayOf(items[0].date) : null);
+    return { key: start ? loc.weekKey(start) : null, start, items };
+  }).filter(w => w.key);
 }
 
-// Ngày bắt đầu tuần từ chữ "Tuần 10(19/10/2026 - 25/10/2026)".
-const weekStart = label => { const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(label || ''); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+/* ---------- Tách & tải trang MỚI (multisite.io.vn/lich-tuan/ → API vanphongso.nau.edu.vn) ---------- */
+const cleanLine = s => String(s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+
+export function parseNewApi(json) {
+  const data = json && json.data ? json.data : {};
+  const lists = [data.lichTuanChung, data.lichBanGiamDoc, data.lichTuanDonVi, data.lichTuanTruongPhoPhong].filter(Array.isArray);
+  const raw = lists.flat();
+  const items = [];
+  for (const ev of raw) {
+    if (!ev || ev.hoan === true) continue;
+    if (ev.trangThai && !/đã duyệt/i.test(String(ev.trangThai))) continue;
+    const dt = ev.thoiGianBatDau ? new Date(ev.thoiGianBatDau) : null;
+    if (!dt || Number.isNaN(dt.getTime())) continue;
+    const date = vnDate(0, dt);
+    const time = vnTime(dt);
+    const content = cleanLine(ev.noiDungCongViec || ev.noiDungCongViecGoc || '').replace(/\.$/, '');
+    if (!content) continue;
+    const chutri = (ev.chuTri || [])
+      .map(x => cleanLine(typeof x === 'string' ? x : (x?.ten || x?.fullname || '')))
+      .filter(Boolean).join('; ');
+    const tpParts = [];
+    if (ev.tatCaCanBo) tpParts.push('Toàn thể cán bộ, giảng viên, viên chức');
+    for (const x of ev.thanhPhanThamDu || []) {
+      const s = cleanLine(typeof x === 'string' ? x : (x?.tenDonVi || x?.ten || ''));
+      if (s) tpParts.push(s);
+    }
+    for (const x of ev.thanhPhanNguoiThamDu || []) {
+      const s = cleanLine(typeof x === 'string' ? x : (x?.ten || x?.fullname || ''));
+      if (s) tpParts.push(s);
+    }
+    if (ev.thanhPhanThamDuKhac) {
+      const s = cleanLine(ev.thanhPhanThamDuKhac);
+      if (s) tpParts.push(s);
+    }
+    const thanhphan = [...new Set(tpParts)].join('\n');
+    let diadiem = (ev.diaDiem || [])
+      .map(x => cleanLine(typeof x === 'string' ? x : (x?.value || x?.tenPhong || '')))
+      .filter(Boolean).join('; ');
+    if (!diadiem && ev.online) diadiem = 'Trực tuyến';
+    items.push({ date, time, content, chutri, thanhphan, diadiem });
+  }
+  return assignIds(items);
+}
+
+async function fetchNewWeeks(count = 2) {
+  const mon = loc.mondayOf(vnDate(0));
+  const weeks = [];
+  for (let k = 0; k < count; k++) {
+    const start = loc.addDays(mon, k * 7);
+    const end = loc.addDays(start, 6);
+    const startMs = Date.parse(`${start}T00:00:00+07:00`);
+    const endMs = Date.parse(`${end}T23:59:59.999+07:00`);
+    const url = `${API_LICH_MOI}/${startMs}/to/${endMs}`;
+    const r = await fetch(url, { headers: { ...UA, Accept: 'application/json' } });
+    if (!r.ok) throw new Error('API lịch mới trả về mã ' + r.status);
+    const json = await r.json();
+    const items = parseNewApi(json);
+    weeks.push({ key: loc.weekKey(start), start, items });
+  }
+  return weeks;
+}
+
+/* ---------- Gộp 2 nguồn & chống trùng ---------- */
+const OLD_TONE = [
+  [/uỷ/g, 'ủy'], [/uỳ/g, 'ùy'], [/uý/g, 'úy'], [/uỹ/g, 'ũy'], [/uỵ/g, 'ụy'],
+  [/oà/g, 'òa'], [/oá/g, 'óa'], [/oả/g, 'ỏa'], [/oã/g, 'õa'], [/oạ/g, 'ọa']
+];
+
+export function canon(s) {
+  let t = String(s || '').normalize('NFC').toLowerCase();
+  for (const [re, rep] of OLD_TONE) t = t.replace(re, rep);
+  return t.replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normTime(t) {
+  const m = /^(\d{1,2})[:h](\d{2})/.exec(String(t || '').trim());
+  return m ? `${String(+m[1]).padStart(2, '0')}:${m[2]}` : String(t || '').trim();
+}
+
+function wordJaccard(a, b) {
+  const sa = new Set(a.split(' ').filter(Boolean));
+  const sb = new Set(b.split(' ').filter(Boolean));
+  if (!sa.size || !sb.size) return 0;
+  let inter = 0;
+  for (const w of sa) if (sb.has(w)) inter++;
+  return inter / (sa.size + sb.size - inter);
+}
+
+export function isDuplicate(a, b) {
+  if (a.date !== b.date) return false;
+  const ca = canon(a.content), cb = canon(b.content);
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  if (normTime(a.time) !== normTime(b.time)) return false;
+  const shorter = ca.length <= cb.length ? ca : cb;
+  const longer = ca.length <= cb.length ? cb : ca;
+  if (shorter.length >= 15 && longer.includes(shorter)) return true;
+  return wordJaccard(ca, cb) >= 0.75;
+}
+
+// Gộp mục của một tuần: ưu tiên nguồn mới (cập nhật trực tiếp hơn), bổ sung mục chưa trùng từ nguồn cũ.
+export function dedupeItems(newItems, oldItems) {
+  const merged = [];
+  const pushUnique = (it) => {
+    const dup = merged.find(x => isDuplicate(x, it));
+    if (!dup) {
+      merged.push({ ...it });
+    } else {
+      // Nếu bản đã giữ thiếu trường (chủ trì / thành phần / địa điểm), mượn từ bản còn lại.
+      if (!dup.chutri && it.chutri) dup.chutri = it.chutri;
+      if (!dup.thanhphan && it.thanhphan) dup.thanhphan = it.thanhphan;
+      if (!dup.diadiem && it.diadiem) dup.diadiem = it.diadiem;
+    }
+  };
+  for (const it of newItems || []) pushUnique(it);
+  for (const it of oldItems || []) pushUnique(it);
+  merged.sort((a, b) => a.date.localeCompare(b.date) || normTime(a.time).localeCompare(normTime(b.time)));
+  return assignIds(merged);
+}
+
+export function mergeWeeks(newWeeks, oldWeeks) {
+  const map = new Map();
+  for (const w of newWeeks || []) {
+    if (!w.key) continue;
+    map.set(w.key, { key: w.key, start: w.start, newItems: w.items || [], oldItems: [] });
+  }
+  for (const w of oldWeeks || []) {
+    if (!w.key) continue;
+    if (!map.has(w.key)) map.set(w.key, { key: w.key, start: w.start, newItems: [], oldItems: w.items || [] });
+    else map.get(w.key).oldItems.push(...(w.items || []));
+  }
+  const out = [];
+  for (const w of map.values()) {
+    const items = dedupeItems(w.newItems, w.oldItems);
+    if (items.length || w.newItems.length || w.oldItems.length) {
+      out.push({ key: w.key, start: w.start, items, _counts: { moi: w.newItems.length, cu: w.oldItems.length, gop: items.length } });
+    }
+  }
+  out.sort((a, b) => a.key.localeCompare(b.key));
+  return out;
+}
 
 /* ---------- So sánh với bản đã lưu ---------- */
 export function diffMine(oldItems, newItems) {
@@ -142,24 +300,42 @@ export function mineOnDate(weekDocs, cfg, date, events = [], done = {}) {
 }
 
 /* ---------- Chạy ---------- */
+async function loadWeeks(DRY, LIVE) {
+  if (DRY && !LIVE) {
+    const oldWeeks = (process.env.FILES || '').split(',').filter(Boolean).map(f => {
+      const items = parsePage(readFileSync(f, 'utf8'));
+      const start = items.length ? loc.mondayOf(items[0].date) : null;
+      return { key: start ? loc.weekKey(start) : null, start, items };
+    }).filter(w => w.key);
+    const newWeeks = (process.env.NEW_FILES || '').split(',').filter(Boolean).map(f => {
+      const items = parseNewApi(JSON.parse(readFileSync(f, 'utf8')));
+      const start = items.length ? loc.mondayOf(items[0].date) : null;
+      return { key: start ? loc.weekKey(start) : null, start, items };
+    }).filter(w => w.key);
+    return mergeWeeks(newWeeks, oldWeeks);
+  }
+  const [resNew, resOld] = await Promise.allSettled([fetchNewWeeks(2), fetchOldWeeks(2)]);
+  if (resNew.status === 'rejected') console.warn('Cảnh báo: không lấy được lịch từ nguồn mới:', resNew.reason?.message || resNew.reason);
+  if (resOld.status === 'rejected') console.warn('Cảnh báo: không lấy được lịch từ nguồn cũ:', resOld.reason?.message || resOld.reason);
+  if (resNew.status === 'rejected' && resOld.status === 'rejected') {
+    throw new Error('Cả hai nguồn lịch (mới và cũ) đều lỗi.');
+  }
+  return mergeWeeks(
+    resNew.status === 'fulfilled' ? resNew.value : [],
+    resOld.status === 'fulfilled' ? resOld.value : []
+  );
+}
+
 async function main() {
   const DRY = process.env.DRY === '1';
-  let pages;
-  if (DRY) {
-    pages = (process.env.FILES || '').split(',').filter(Boolean).map(f => ({ label: '', html: readFileSync(f, 'utf8') }));
-  } else {
-    pages = await fetchWeeks(2);
-  }
-  const weeks = pages.map(p => {
-    const items = parsePage(p.html);
-    const start = weekStart(p.label) || (items.length ? loc.mondayOf(items[0].date) : null);
-    return { key: start ? loc.weekKey(start) : null, start, items };
-  }).filter(w => w.key);
-  if (!weeks.length) throw new Error('Không tách được tuần nào – có thể trang trường đã đổi giao diện.');
+  const LIVE = process.env.LIVE === '1';
+  const weeks = await loadWeeks(DRY, LIVE);
+  if (!weeks.length) throw new Error('Không tách được tuần nào từ cả hai nguồn – có thể trang trường đã đổi giao diện.');
 
   if (DRY) {
     for (const w of weeks) {
-      console.log(`\n== ${w.key} (từ ${w.start}) – ${w.items.length} mục`);
+      const c = w._counts;
+      console.log(`\n== ${w.key} (từ ${w.start}) – Mới: ${c.moi}, Cũ: ${c.cu} → Sau gộp: ${c.gop} mục`);
       for (const it of w.items) {
         const m = loc.matchItem(it, loc.DEFAULT_CFG);
         console.log(`${m.mine ? '★' : ' '} ${it.date} ${it.time} ${it.content}  [${it.id}]${m.mine ? '  ← ' + m.roles.map(r => r.name + ': ' + r.kw).join(' | ') : ''}`);
@@ -201,7 +377,7 @@ async function main() {
     const all = await db.collection(`users/${uid}/lich`).get();
     for (const d of all.docs) if (d.id < oldKey) await d.ref.delete();
 
-    console.log(`Đã lưu ${weeks.map(w => `${w.key}: ${w.items.length} mục`).join(', ')}; thay đổi của Thầy: ${changes.length}`);
+    console.log(`Đã lưu ${weeks.map(w => `${w.key}: ${w.items.length} mục (mới ${w._counts.moi}, cũ ${w._counts.cu})`).join(', ')}; thay đổi của Thầy: ${changes.length}`);
     if (!changes.length || quiet) continue;
     const msg = { title: 'Lịch trường thay đổi', body: describeChanges(changes) };
     const res = await messaging.sendEach(docs.map(d => ({ token: d.data().token, data: msg, webpush: { headers: { Urgency: 'high', TTL: '3600' } } })));
